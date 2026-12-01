@@ -1,6 +1,6 @@
 // เวลาออกเดินทางที่ผู้ใช้เลือก — ใช้คำนวณเวลาถึงแต่ละจุด (ไม่ล็อกไว้ที่ "ตอนนี้")
 
-const INPUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
+const INPUT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?$/;
 
 /** ค่าจาก <input type="datetime-local"> → timestamp (เวลาท้องถิ่น) · ค่าว่าง/ผิดรูป = null คือออกตอนนี้ */
 export function parseDepartureInput(value: string): number | null {

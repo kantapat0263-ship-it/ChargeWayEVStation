@@ -11,6 +11,10 @@ describe('parseDepartureInput', () => {
   it('อ่านค่าจาก <input type="datetime-local"> เป็นเวลาท้องถิ่น', () => {
     expect(parseDepartureInput('2026-12-02T06:30')).toBe(local(2026, 12, 2, 6, 30));
   });
+  it('ค่าที่มีวินาทีติดมาก็อ่านได้ ไม่กลายเป็น "ออกตอนนี้" เงียบ ๆ', () => {
+    expect(parseDepartureInput('2026-12-02T06:30:00')).toBe(local(2026, 12, 2, 6, 30));
+    expect(parseDepartureInput('2026-12-02T06:30:00.000')).toBe(local(2026, 12, 2, 6, 30));
+  });
   it('รูปแบบผิดได้ null ไม่ใช่ NaN', () => {
     expect(parseDepartureInput('พรุ่งนี้เช้า')).toBeNull();
     expect(parseDepartureInput('2026-13-40T99:99')).toBeNull();
@@ -50,6 +54,11 @@ describe('legEndEtas', () => {
       depart + 3600_000,
       depart + 3 * 3600_000,
     ]);
+  });
+  it('จุดแวะที่ห่างปลายทางไม่ถึงกิโลต้องแยกฝั่งถูก (ใช้ระยะไม่ปัด)', () => {
+    // ปั๊มที่ 99.6 กม. อยู่ก่อนปลายทาง 1 (100 กม.) · ปั๊มที่ 100.4 กม. อยู่หลัง
+    expect(legEndEtas(depart, legs, [99.6], 30)[0]).toBe(depart + 3600_000 + 30 * 60_000);
+    expect(legEndEtas(depart, legs, [100.4], 30)[0]).toBe(depart + 3600_000);
   });
   it('บวกเวลาชาร์จเฉพาะจุดแวะที่อยู่ก่อนถึงปลายทางนั้น', () => {
     // ชาร์จที่กม. 150 (อยู่ในเลกที่สอง) → ปลายทาง 1 ไม่โดน ปลายทาง 2 โดน 30 นาที

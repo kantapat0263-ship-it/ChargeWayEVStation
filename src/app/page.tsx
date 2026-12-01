@@ -776,6 +776,7 @@ function TripForm({
       pricingNetworkId: t.pricingNetworkId,
       tariffMode: t.tariffMode,
       roundTrip,
+      departureTs: parseDepartureInput(departAt),
     });
     toast({ title: 'โหลดทริปแล้ว', description: t.name });
   };
@@ -1465,6 +1466,8 @@ function MapView({
   const [tripEta, setTripEta] = useState<{ destTs: number; totalTripMin: number; departTs: number } | null>(null);
   // เวลาถึงปลายทางแต่ละจุดตามลำดับ (index ตรงกับหมุดปลายทาง 1, 2, 3…)
   const [destEtas, setDestEtas] = useState<number[]>([]);
+  // เวลาออกที่ใช้กับแผนปัจจุบัน — ตรึงไว้ตอนเฟสหนึ่ง ให้เฟสสอง (เลือกปั๊มใหม่ทีหลัง) ใช้เวลาเดียวกัน
+  const planDepartTsRef = useRef<number>(0);
   const [rangeAdjust, setRangeAdjust] = useState<{
     baseRange: number; effRange: number; reducePct: number; tempC: number; avgKmh: number;
     tempSource: 'auto' | 'manual' | 'fallback';
@@ -1541,7 +1544,7 @@ function MapView({
         const target = tripData.targetCharge ?? DEFAULT_TARGET_CHARGE;
 
         // จำลอง %แบตผ่านทีละเลก แล้วชาร์จที่แต่ละปั๊ม "เท่าที่ต้องใช้" ถึงเป้าถัดไป
-        const departTs = tripData.departureTs ?? Date.now(); // เวลาออกที่ผู้ใช้เลือก (ไม่ตั้ง = ตอนนี้)
+        const departTs = planDepartTsRef.current; // ตรึงไว้ตั้งแต่เฟสหนึ่ง
         let soc = tripData.startSoc ?? 100;
         let clockMin = 0;
         let totalCost = 0;
@@ -1954,8 +1957,8 @@ function MapView({
         for (let i = 0; i < path.length - 1; i++) {
           segmentKms.push(google.maps.geometry.spherical.computeDistanceBetween(path[i], path[i + 1]) / 1000);
         }
-        const stops: any[] = planStopIndices(segmentKms, firstLegRange, nextLegRange)
-          .map(p => ({ location: path[p.index], atKm: p.atKm }));
+        const stopPoints = planStopIndices(segmentKms, firstLegRange, nextLegRange);
+        const stops: any[] = stopPoints.map(p => ({ location: path[p.index], atKm: p.atKm }));
 
         const foundLists = await Promise.all(
           stops.map((s: any) => searchStationsAtLocation(s.location, searchRadius))
@@ -1966,7 +1969,8 @@ function MapView({
         // คำนวณเวลาชาร์จ + ค่าไฟต่อจุด + เวลาถึง (ETA) ตามเวลาออกที่ผู้ใช้เลือก (ไม่ตั้ง = ตอนนี้)
         const totalKm = totalDistM / 1000;
         const totalDurationSec = totalDurS;
-        const departTs = tripData.departureTs ?? Date.now();
+        const departTs = tripData.departureTs ?? Date.now(); // เวลาออกที่ผู้ใช้เลือก (ไม่ตั้ง = ตอนนี้)
+        planDepartTsRef.current = departTs;
         const chargePercent = Math.max(0, targetCharge - minBatteryThreshold) / 100;
         const perStopKwh = batteryKwh * chargePercent;
         // เวลาชาร์จคิดตามกราฟชาร์จจริง (ช้าลงช่วงท้าย) แทนแบบเชิงเส้น
@@ -1991,10 +1995,15 @@ function MapView({
         const totalTripMin = totalDurationSec / 60 + totalChargeMin;
         setTripEta({ destTs, totalTripMin: Math.round(totalTripMin), departTs });
         // เวลาถึงปลายทางแต่ละจุด: เวลาขับจริงของแต่ละเลก + เวลาชาร์จของจุดแวะที่อยู่ก่อนหน้า
+        // จุดแวะวางบน overview_path แต่ระยะเลกมาจาก Directions — แปลงระยะเลกเป็นมาตรเดียวกัน
+        // และใช้ระยะจุดแวะแบบไม่ปัด ไม่งั้นปั๊มที่ห่างปลายทางไม่ถึงกิโลจะถูกนับผิดฝั่ง
+        const cumPathKm = [0];
+        segmentKms.forEach(k => cumPathKm.push(cumPathKm[cumPathKm.length - 1] + k));
+        const pathKmPerDirKm = totalKm > 0 ? cumPathKm[cumPathKm.length - 1] / totalKm : 1;
         setDestEtas(legEndEtas(
           departTs,
-          legs.slice(0, destMarkerCount).map(l => ({ km: (l.distance?.value || 0) / 1000, sec: l.duration?.value || 0 })),
-          stops.map((s: any) => s.atKm),
+          legs.slice(0, destMarkerCount).map(l => ({ km: ((l.distance?.value || 0) / 1000) * pathKmPerDirKm, sec: l.duration?.value || 0 })),
+          stopPoints.map(p => cumPathKm[p.index]),
           perStopMin,
         ));
 
