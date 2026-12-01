@@ -101,6 +101,7 @@ import * as Sentry from '@sentry/nextjs';
 import { type SavedTrip, loadTrips, saveTrip, deleteTrip } from '@/lib/trips';
 import { type Favorites, type FavKind, loadRecents, addRecent, loadFavorites, setFavorite, clearFavorite } from '@/lib/places';
 import { speedRangeFactor, tempRangeFactor, fetchTemperature, chargeMinutes } from '@/lib/range-model';
+import { parseDepartureInput, toDepartureInput, formatEtaClock, legEndEtas } from '@/lib/departure';
 import { cn } from '@/lib/utils';
 
 // ตั้งค่า NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ใน .env.local / Vercel (ดู README + .env.example)
@@ -210,9 +211,9 @@ function formatMinutes(min: number): string {
   return `${h} ชม. ${m} นาที`;
 }
 
-// แปลง timestamp เป็นเวลานาฬิกาแบบไทย เช่น "14:35 น."
+// แปลง timestamp เป็นเวลานาฬิกาแบบไทย เช่น "14:35 น." — ถ้าไม่ใช่วันนี้จะมีวันที่นำหน้า เช่น "2 ธ.ค. 06:30 น."
 function formatClock(ts: number): string {
-  return new Date(ts).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }) + ' น.';
+  return formatEtaClock(ts);
 }
 
 // ตรวจสถานะเปิด/ปิดของสถานี (รองรับทั้ง isOpen() และ open_now แบบเดิม)
@@ -412,6 +413,7 @@ function TripForm({
   const [tempMode, setTempMode] = useState<'auto' | 'manual'>('auto'); // อุณหภูมิเฉลี่ย: อัตโนมัติ/กำหนดเอง
   const [manualTemp, setManualTemp] = useState(32); // °C (ใช้เมื่อ tempMode = manual)
   const [roundTrip, setRoundTrip] = useState(false); // วางแผนไป-กลับ (คำนวณชาร์จรวมทั้งขาไปและขากลับ)
+  const [departAt, setDepartAt] = useState(''); // เวลาออกเดินทาง (datetime-local) — ว่าง = ออกตอนนี้
 
   // จำการตั้งค่าไว้ใน localStorage — โหลดครั้งแรก แล้วบันทึกทุกครั้งที่เปลี่ยน (หลังโหลดเสร็จ)
   const prefsLoaded = useRef(false);
@@ -688,6 +690,7 @@ function TripForm({
       tempMode,
       manualTemp,
       roundTrip,
+      departureTs: parseDepartureInput(departAt),
     });
   };
 
@@ -1053,6 +1056,41 @@ function TripForm({
               <div className={cn("w-5 h-5 rounded-full bg-white shadow transition-transform", roundTrip && "translate-x-5")} />
             </div>
           </button>
+
+          {/* เวลาออกเดินทาง — ใช้คำนวณเวลาถึงแต่ละจุด ไม่ตั้ง = ออกตอนนี้ */}
+          <div className={cn(
+            "w-full flex items-center gap-3 p-3 rounded-2xl border-2 transition-all",
+            departAt ? "bg-primary/10 border-primary/40" : "bg-background border-border/60"
+          )}>
+            <div className={cn("p-2 rounded-xl shrink-0", departAt ? "bg-primary text-white" : "bg-muted text-muted-foreground")}>
+              <Clock className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className={cn("text-[13px] font-black", departAt ? "text-primary" : "text-foreground")}>
+                เวลาออกเดินทาง
+              </p>
+              {departAt ? (
+                <input
+                  type="datetime-local"
+                  value={departAt}
+                  onChange={e => setDepartAt(e.target.value)}
+                  aria-label="เวลาออกเดินทาง"
+                  className="w-full bg-transparent text-[12px] font-bold text-foreground outline-none"
+                />
+              ) : (
+                <p className="text-[10px] font-medium text-muted-foreground">ตอนนี้ — แตะ "ตั้งเวลา" ถ้าจะออกทีหลัง</p>
+              )}
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="shrink-0 rounded-xl text-[11px] font-black"
+              onClick={() => setDepartAt(departAt ? '' : toDepartureInput(Date.now()))}
+            >
+              {departAt ? 'ออกตอนนี้' : 'ตั้งเวลา'}
+            </Button>
+          </div>
         </div>
       </section>
 
@@ -1424,7 +1462,9 @@ function MapView({
     // รายจุด (index ตรงกับ plannedStops) — มีเมื่อคำนวณผ่านเส้นทางจริงแบบ waypoint แล้ว
     stops?: ({ kwh: number; min: number } | null)[];
   } | null>(null);
-  const [tripEta, setTripEta] = useState<{ destTs: number; totalTripMin: number } | null>(null);
+  const [tripEta, setTripEta] = useState<{ destTs: number; totalTripMin: number; departTs: number } | null>(null);
+  // เวลาถึงปลายทางแต่ละจุดตามลำดับ (index ตรงกับหมุดปลายทาง 1, 2, 3…)
+  const [destEtas, setDestEtas] = useState<number[]>([]);
   const [rangeAdjust, setRangeAdjust] = useState<{
     baseRange: number; effRange: number; reducePct: number; tempC: number; avgKmh: number;
     tempSource: 'auto' | 'manual' | 'fallback';
@@ -1501,7 +1541,7 @@ function MapView({
         const target = tripData.targetCharge ?? DEFAULT_TARGET_CHARGE;
 
         // จำลอง %แบตผ่านทีละเลก แล้วชาร์จที่แต่ละปั๊ม "เท่าที่ต้องใช้" ถึงเป้าถัดไป
-        const now = Date.now();
+        const departTs = tripData.departureTs ?? Date.now(); // เวลาออกที่ผู้ใช้เลือก (ไม่ตั้ง = ตอนนี้)
         let soc = tripData.startSoc ?? 100;
         let clockMin = 0;
         let totalCost = 0;
@@ -1509,14 +1549,18 @@ function MapView({
         const rates: number[] = [];
         const perStop: ({ kwh: number; min: number } | null)[] = plannedStops.map(() => null);
         const etaByStop: (number | null)[] = plannedStops.map(() => null);
+        const viaEtas: number[] = []; // เวลาถึงปลายทางระหว่างทาง/จุดกลับตัว ตามลำดับ
 
         for (let w = 0; w < points.length; w++) {
           soc -= (legKm[w] / effRange) * 100;
           clockMin += legMin[w];
-          const arrival = new Date(now + clockMin * 60000);
+          const arrival = new Date(departTs + clockMin * 60000);
 
-          // จุดกลับตัว (ทริปไป-กลับ) — แค่ผ่าน ไม่ชาร์จ SoC ไหลต่อ
-          if (points[w].kind !== 'station') continue;
+          // ปลายทางระหว่างทาง/จุดกลับตัว — แค่ผ่าน ไม่ชาร์จ SoC ไหลต่อ
+          if (points[w].kind !== 'station') {
+            viaEtas.push(arrival.getTime());
+            continue;
+          }
 
           const fromSoc = Math.max(0, soc);
           // ระยะที่ไฟชุดนี้ต้องครอบคลุม: รวมทุกเลกจนถึงปั๊มถัดไปหรือจุดจบทริป
@@ -1544,7 +1588,9 @@ function MapView({
           duration: formatMinutes(Math.round(totalDriveMin)),
           distanceKm: totalKm,
         });
-        setTripEta({ destTs: now + clockMin * 60000, totalTripMin: Math.round(clockMin) });
+        setTripEta({ destTs: departTs + clockMin * 60000, totalTripMin: Math.round(clockMin), departTs });
+        // ไป-กลับ: ทุกปลายทางเป็นจุดผ่าน · ขาเดียว: ปลายทางสุดท้ายคือจุดจบทริป
+        setDestEtas(roundTrip ? viaEtas : [...viaEtas, departTs + clockMin * 60000]);
         setPlannedStops((prev: any[]) =>
           prev.map((s, i) => (etaByStop[i] != null ? { ...s, etaTs: etaByStop[i] } : s))
         );
@@ -1663,6 +1709,7 @@ function MapView({
     setRouteInfo(null);
     setChargeStats(null);
     setTripEta(null);
+    setDestEtas([]);
     setRangeAdjust(null);
     setViaPoints([]);
     setRouteMarkers([]);
@@ -1843,6 +1890,7 @@ function MapView({
         setExpandedStop(null);
         setChargeStats(null);
         setTripEta(null);
+        setDestEtas([]);
         setRangeAdjust(null);
 
         const path = result.routes[0].overview_path;
@@ -1915,10 +1963,10 @@ function MapView({
         if (seq !== planSeqRef.current) return;
         const allFoundStations: any[] = foundLists.flat();
 
-        // คำนวณเวลาชาร์จ + ค่าไฟต่อจุด + เวลาถึง (ETA) ตามเวลาออกเดินทาง = ตอนนี้
+        // คำนวณเวลาชาร์จ + ค่าไฟต่อจุด + เวลาถึง (ETA) ตามเวลาออกที่ผู้ใช้เลือก (ไม่ตั้ง = ตอนนี้)
         const totalKm = totalDistM / 1000;
         const totalDurationSec = totalDurS;
-        const now = Date.now();
+        const departTs = tripData.departureTs ?? Date.now();
         const chargePercent = Math.max(0, targetCharge - minBatteryThreshold) / 100;
         const perStopKwh = batteryKwh * chargePercent;
         // เวลาชาร์จคิดตามกราฟชาร์จจริง (ช้าลงช่วงท้าย) แทนแบบเชิงเส้น
@@ -1929,7 +1977,7 @@ function MapView({
         const rates: number[] = [];
         stops.forEach((s) => {
           const driveSec = totalKm > 0 ? (s.atKm / totalKm) * totalDurationSec : 0;
-          const arrival = new Date(now + driveSec * 1000 + cumulativeChargeMin * 60000);
+          const arrival = new Date(departTs + driveSec * 1000 + cumulativeChargeMin * 60000);
           s.etaTs = arrival.getTime();           // เวลาถึงจุดแวะ (ก่อนชาร์จ)
           cumulativeChargeMin += perStopMin;      // บวกเวลาชาร์จที่จุดนี้
           const rate = getTariffRate(pricingNetworkId, tariffMode, arrival);
@@ -1939,9 +1987,16 @@ function MapView({
 
         // ETA ถึงปลายทาง = เวลาขับทั้งหมด + เวลาชาร์จรวมทุกจุด
         const totalChargeMin = perStopMin * stops.length;
-        const destTs = now + totalDurationSec * 1000 + totalChargeMin * 60000;
+        const destTs = departTs + totalDurationSec * 1000 + totalChargeMin * 60000;
         const totalTripMin = totalDurationSec / 60 + totalChargeMin;
-        setTripEta({ destTs, totalTripMin: Math.round(totalTripMin) });
+        setTripEta({ destTs, totalTripMin: Math.round(totalTripMin), departTs });
+        // เวลาถึงปลายทางแต่ละจุด: เวลาขับจริงของแต่ละเลก + เวลาชาร์จของจุดแวะที่อยู่ก่อนหน้า
+        setDestEtas(legEndEtas(
+          departTs,
+          legs.slice(0, destMarkerCount).map(l => ({ km: (l.distance?.value || 0) / 1000, sec: l.duration?.value || 0 })),
+          stops.map((s: any) => s.atKm),
+          perStopMin,
+        ));
 
         if (stops.length > 0) {
           const minRate = Math.min(...rates);
@@ -2098,7 +2153,10 @@ function MapView({
       lines.push(`🔌 ชาร์จรวม ~${totalKwh} kWh · เวลาชาร์จ ~${formatMinutes(chargeStats.totalMin)}`);
       lines.push(`💰 ค่าไฟรวม ~${chargeStats.totalCost.toLocaleString()} ฿ (${netName} ${chargeStats.rateLabel} ฿/kWh)`);
     }
-    if (tripEta) lines.push(`🕒 ถึงปลายทาง ~${formatClock(tripEta.destTs)} (รวม ${formatMinutes(tripEta.totalTripMin)})`);
+    if (tripEta) {
+      lines.push(`🚗 ออกเดินทาง ${formatClock(tripEta.departTs)}`);
+      lines.push(`🕒 ถึงปลายทาง ~${formatClock(tripEta.destTs)} (รวม ${formatMinutes(tripEta.totalTripMin)})`);
+    }
     return lines.join('\n');
   };
 
@@ -2145,13 +2203,19 @@ function MapView({
                   <span className="text-[10px] font-black">{m.label}</span>
                 </div>
               ) : /^\d+$/.test(m.label) ? (
-                <div className="w-8 h-8 rounded-full bg-red-600 text-white border-2 border-white shadow-xl flex items-center justify-center text-sm font-black">
-                  {m.label}
+                <div className="flex flex-col items-center gap-0.5">
+                  <div className="w-8 h-8 rounded-full bg-red-600 text-white border-2 border-white shadow-xl flex items-center justify-center text-sm font-black">
+                    {m.label}
+                  </div>
+                  {destEtas[i - 1] != null && (
+                    <span className="bg-red-600 text-white text-[8px] font-bold px-1.5 py-0.5 rounded-full shadow">~{formatClock(destEtas[i - 1])}</span>
+                  )}
                 </div>
               ) : (
                 <div className="bg-red-600 text-white px-2.5 py-1 rounded-full shadow-xl border-2 border-white flex items-center gap-1">
                   <Navigation className="w-3.5 h-3.5 fill-white" />
                   <span className="text-[10px] font-black">{m.label}</span>
+                  {destEtas[i - 1] != null && <span className="text-[9px] font-bold opacity-90">~{formatClock(destEtas[i - 1])}</span>}
                 </div>
               )}
             </AdvancedMarker>
@@ -2332,7 +2396,7 @@ function MapView({
                     <div className="min-w-0">
                       <p className="text-[10px] text-muted-foreground uppercase font-black">ถึงปลายทางโดยประมาณ</p>
                       <p className="text-[11px] font-bold text-muted-foreground">
-                        รวมเวลาเดินทาง {formatMinutes(tripEta.totalTripMin)}
+                        ออก {formatClock(tripEta.departTs)} · รวมเวลาเดินทาง {formatMinutes(tripEta.totalTripMin)}
                         {chargeStats ? ' (รวมชาร์จ)' : ''}
                       </p>
                     </div>
