@@ -48,7 +48,7 @@ export function buildTimeline(
         segKm.push(d);
         geoKm += d;
       }
-      if (pts.length === 1) { km += stepKm; driveSec += step.sec; return; }
+      if (pts.length === 1) { km += stepKm; driveSec += step.sec; push(pts[0], km, driveSec + pauseSec); return; }
 
       for (let i = 1; i < pts.length; i++) {
         // ส่วนของ step ที่ช่วงนี้กินไป (step ยาวศูนย์ → ยกทั้งหมดไปไว้ช่วงสุดท้าย)
@@ -62,7 +62,7 @@ export function buildTimeline(
             lat: pts[i - 1].lat + (pts[i].lat - pts[i - 1].lat) * r,
             lng: pts[i - 1].lng + (pts[i].lng - pts[i - 1].lng) * r,
           };
-          const atKm = km + (nKm - km) * r;
+          const atKm = Math.min(nKm, Math.max(km, p.atKm));
           const atDrive = driveSec + (nDrive - driveSec) * r;
           push(at, atKm, atDrive + pauseSec);
           pauseSec += p.sec;
@@ -82,7 +82,30 @@ export function buildTimeline(
     }
   });
 
+  while (pi < pauses.length && out.length > 0) {
+    const p = pauses[pi++];
+    const last = out[out.length - 1];
+    const atKm = Math.max(km, p.atKm);
+    push(last, atKm, driveSec + pauseSec);
+    pauseSec += p.sec;
+    push(last, atKm, driveSec + pauseSec);
+  }
+
   return out;
+}
+
+/** เวลา (วินาทีนับจากออก) ที่ไปถึงระยะ km — ตรงจุดชาร์จพอดีได้เวลาถึง (ก่อนชาร์จ) */
+export function timeAtKm(tl: TimelinePoint[], km: number): number {
+  if (tl.length === 0) return 0;
+  if (km <= tl[0].km) return tl[0].sec;
+  for (let i = 0; i < tl.length - 1; i++) {
+    const a = tl[i], b = tl[i + 1];
+    if (b.km >= km) {
+      const t = b.km > a.km ? (km - a.km) / (b.km - a.km) : 0;
+      return a.sec + (b.sec - a.sec) * t;
+    }
+  }
+  return tl[tl.length - 1].sec;
 }
 
 /**

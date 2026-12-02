@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildTimeline, locateOnTimeline, type TimelineStep } from '../route-timeline';
+import { buildTimeline, locateOnTimeline, timeAtKm, type TimelineStep } from '../route-timeline';
 
 // เส้นตรงตามเส้นศูนย์สูตร — 1 องศา lng ≈ 111 กม. (ระยะของ step ใช้ค่าที่ Directions ให้ ไม่ใช่ค่าเรขาคณิต)
 const p = (lng: number) => ({ lat: 0, lng });
@@ -38,6 +38,28 @@ describe('buildTimeline', () => {
     const tl = buildTimeline([[step(0, 1, 100_000, 3600), { path: [p(1), p(1)], meters: 0, sec: 30 }]]);
     expect(tl.every(x => Number.isFinite(x.km) && Number.isFinite(x.sec))).toBe(true);
     expect(tl[tl.length - 1].sec).toBe(3630);
+  });
+});
+
+describe('timeAtKm', () => {
+  const tl = buildTimeline([[{ path: [p(0), p(2)], meters: 200_000, sec: 7200 }]], [], [{ atKm: 50, sec: 600 }]);
+  it('ตรงจุดชาร์จพอดีได้เวลาถึง (ก่อนชาร์จ)', () => {
+    expect(timeAtKm(tl, 50)).toBeCloseTo(1800, 6);
+  });
+  it('เลยจุดชาร์จไปแล้วรวมเวลาชาร์จ', () => {
+    expect(timeAtKm(tl, 100)).toBeCloseTo(4200, 6);
+  });
+  it('จุดชาร์จที่เลยปลายเส้นเล็กน้อยไม่หาย — หยุดที่ปลายเส้น', () => {
+    const t2 = buildTimeline([[{ path: [p(0), p(1)], meters: 100_000, sec: 3600 }]], [], [{ atKm: 100.2, sec: 600 }]);
+    expect(timeAtKm(t2, 100.2)).toBeCloseTo(3600, 6);
+    expect(t2[t2.length - 1].sec).toBeCloseTo(4200, 6);
+  });
+});
+
+describe('step ที่มีจุดเดียว', () => {
+  it('ไม่ทำเวลาท้ายเส้นหาย', () => {
+    const tl = buildTimeline([[step(0, 1, 100_000, 60), { path: [p(1)], meters: 0, sec: 30 }]]);
+    expect(tl[tl.length - 1].sec).toBe(90);
   });
 });
 

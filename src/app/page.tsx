@@ -102,7 +102,7 @@ import { type SavedTrip, loadTrips, saveTrip, deleteTrip } from '@/lib/trips';
 import { type Favorites, type FavKind, loadRecents, addRecent, loadFavorites, setFavorite, clearFavorite } from '@/lib/places';
 import { speedRangeFactor, tempRangeFactor, fetchTemperature, chargeMinutes } from '@/lib/range-model';
 import { parseDepartureInput, toDepartureInput, formatEtaClock, legEndEtas } from '@/lib/departure';
-import { buildTimeline, locateOnTimeline, type TimelinePoint, type TimelineStep } from '@/lib/route-timeline';
+import { buildTimeline, locateOnTimeline, timeAtKm, type TimelinePoint, type TimelineStep } from '@/lib/route-timeline';
 import { cn } from '@/lib/utils';
 
 // ตั้งค่า NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ใน .env.local / Vercel (ดู README + .env.example)
@@ -1423,12 +1423,20 @@ function TripForm({
 }
 
 // แปลง legs ของ Directions เป็น steps แบบพิกัดธรรมดา สำหรับเส้นเวลาตามเส้นทาง
+// ปรับยอดรวมของ step ให้เท่าระยะ/เวลาของเลก — ปลายเส้นจึงตรงกับเวลาถึงที่คิดจากเลกพอดี
 function timelineLegs(legs: google.maps.DirectionsLeg[]): TimelineStep[][] {
-  return legs.map(l => (l.steps || []).map(s => ({
-    path: (s.path?.length ? s.path : [s.start_location, s.end_location]).map(p => ({ lat: p.lat(), lng: p.lng() })),
-    meters: s.distance?.value || 0,
-    sec: s.duration?.value || 0,
-  })));
+  return legs.map(l => {
+    const steps = l.steps || [];
+    const sumM = steps.reduce((a, s) => a + (s.distance?.value || 0), 0);
+    const sumS = steps.reduce((a, s) => a + (s.duration?.value || 0), 0);
+    const kM = sumM > 0 && l.distance?.value ? l.distance.value / sumM : 1;
+    const kS = sumS > 0 && l.duration?.value ? l.duration.value / sumS : 1;
+    return steps.map(s => ({
+      path: ((s.path?.length ?? 0) >= 2 ? s.path : [s.start_location, s.end_location]).map(p => ({ lat: p.lat(), lng: p.lng() })),
+      meters: (s.distance?.value || 0) * kM,
+      sec: (s.duration?.value || 0) * kS,
+    }));
+  });
 }
 
 function MapView({
@@ -1648,6 +1656,8 @@ function MapView({
   // ดึงรายละเอียดเพิ่มเติมของสถานีที่เลือก (เบอร์โทร/เว็บไซต์/เวลาเปิด)
   // ลอง Places API (New) ก่อน แล้ว fallback ไป PlacesService.getDetails แบบเก่า
   const selectStation = useCallback(async (station: any) => {
+    hoverPinnedRef.current = false;
+    setRouteHover(null);
     setSelectedStation(station);
     map?.panTo(station.geometry.location);
     if (!placesLib || !map || station.formatted_phone_number || station.website) return;
@@ -1706,6 +1716,7 @@ function MapView({
       // ปิดหมุด A/B/C ของ Google — วาดหมุดตัวเลขตามลำดับปลายทางเองแทน (routeMarkers)
       suppressMarkers: true,
       polylineOptions: {
+        clickable: false, // ให้เส้นใสด้านบนรับเมาส์แทน และโหมดเลือกจุดคลิกผ่านถึงแผนที่
         strokeColor: '#4080BF',
         strokeWeight: 6,
         strokeOpacity: 0.8
@@ -2030,14 +2041,21 @@ function MapView({
         // เวลาชาร์จคิดตามกราฟชาร์จจริง (ช้าลงช่วงท้าย) แทนแบบเชิงเส้น
         const perStopMin = chargeMinutes(batteryKwh, chargingKw, minBatteryThreshold, targetCharge);
 
+        // เส้นเวลาตามเส้นทาง (เวลาของถนนแต่ละช่วง + ชาร์จ ณ จุดแวะ) — ใช้ทั้งป้ายบนเส้นและเวลาถึงจุดแวะ
+        // จุดแวะวางบน overview_path แต่ระยะเลก/step มาจาก Directions — แปลงเป็นมาตรเดียวกัน
+        // และใช้ระยะจุดแวะแบบไม่ปัด ไม่งั้นปั๊มที่ห่างปลายทางไม่ถึงกิโลจะถูกนับผิดฝั่ง
+        const cumPathKm = [0];
+        segmentKms.forEach(k => cumPathKm.push(cumPathKm[cumPathKm.length - 1] + k));
+        const pathKmPerDirKm = totalKm > 0 ? cumPathKm[cumPathKm.length - 1] / totalKm : 1;
+        const stopDirKm = stopPoints.map(p => cumPathKm[p.index] / (pathKmPerDirKm || 1));
+        const timeline = buildTimeline(timelineLegs(legs), [], stopDirKm.map(atKm => ({ atKm, sec: perStopMin * 60 })));
+        setRouteTimeline({ points: timeline, departTs });
+
         let totalCost = 0;
-        let cumulativeChargeMin = 0;
         const rates: number[] = [];
-        stops.forEach((s) => {
-          const driveSec = totalKm > 0 ? (s.atKm / totalKm) * totalDurationSec : 0;
-          const arrival = new Date(departTs + driveSec * 1000 + cumulativeChargeMin * 60000);
+        stops.forEach((s, i) => {
+          const arrival = new Date(departTs + timeAtKm(timeline, stopDirKm[i]) * 1000);
           s.etaTs = arrival.getTime();           // เวลาถึงจุดแวะ (ก่อนชาร์จ)
-          cumulativeChargeMin += perStopMin;      // บวกเวลาชาร์จที่จุดนี้
           const rate = getTariffRate(pricingNetworkId, tariffMode, arrival);
           rates.push(rate);
           totalCost += perStopKwh * rate;
@@ -2049,26 +2067,12 @@ function MapView({
         const totalTripMin = totalDurationSec / 60 + totalChargeMin;
         setTripEta({ destTs, totalTripMin: Math.round(totalTripMin), departTs });
         // เวลาถึงปลายทางแต่ละจุด: เวลาขับจริงของแต่ละเลก + เวลาชาร์จของจุดแวะที่อยู่ก่อนหน้า
-        // จุดแวะวางบน overview_path แต่ระยะเลกมาจาก Directions — แปลงระยะเลกเป็นมาตรเดียวกัน
-        // และใช้ระยะจุดแวะแบบไม่ปัด ไม่งั้นปั๊มที่ห่างปลายทางไม่ถึงกิโลจะถูกนับผิดฝั่ง
-        const cumPathKm = [0];
-        segmentKms.forEach(k => cumPathKm.push(cumPathKm[cumPathKm.length - 1] + k));
-        const pathKmPerDirKm = totalKm > 0 ? cumPathKm[cumPathKm.length - 1] / totalKm : 1;
         setDestEtas(legEndEtas(
           departTs,
           legs.slice(0, destMarkerCount).map(l => ({ km: ((l.distance?.value || 0) / 1000) * pathKmPerDirKm, sec: l.duration?.value || 0 })),
           stopPoints.map(p => cumPathKm[p.index]),
           perStopMin,
         ));
-        // จุดแวะอยู่บนมาตร overview_path — แปลงกลับเป็นมาตรของ Directions ให้ตรงกับระยะของ step
-        setRouteTimeline({
-          points: buildTimeline(
-            timelineLegs(legs),
-            [],
-            stopPoints.map(p => ({ atKm: cumPathKm[p.index] / (pathKmPerDirKm || 1), sec: perStopMin * 60 })),
-          ),
-          departTs,
-        });
 
         if (stops.length > 0) {
           const minRate = Math.min(...rates);
