@@ -102,6 +102,7 @@ import { type SavedTrip, loadTrips, saveTrip, deleteTrip } from '@/lib/trips';
 import { type Favorites, type FavKind, loadRecents, addRecent, loadFavorites, setFavorite, clearFavorite } from '@/lib/places';
 import { speedRangeFactor, tempRangeFactor, fetchTemperature, chargeMinutes } from '@/lib/range-model';
 import { parseDepartureInput, toDepartureInput, formatEtaClock, legEndEtas } from '@/lib/departure';
+import { buildTimeline, locateOnTimeline, type TimelinePoint, type TimelineStep } from '@/lib/route-timeline';
 import { cn } from '@/lib/utils';
 
 // ตั้งค่า NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ใน .env.local / Vercel (ดู README + .env.example)
@@ -1421,6 +1422,15 @@ function TripForm({
   );
 }
 
+// แปลง legs ของ Directions เป็น steps แบบพิกัดธรรมดา สำหรับเส้นเวลาตามเส้นทาง
+function timelineLegs(legs: google.maps.DirectionsLeg[]): TimelineStep[][] {
+  return legs.map(l => (l.steps || []).map(s => ({
+    path: (s.path?.length ? s.path : [s.start_location, s.end_location]).map(p => ({ lat: p.lat(), lng: p.lng() })),
+    meters: s.distance?.value || 0,
+    sec: s.duration?.value || 0,
+  })));
+}
+
 function MapView({
   tripData,
   isPickingOnMap,
@@ -1468,6 +1478,10 @@ function MapView({
   const [destEtas, setDestEtas] = useState<number[]>([]);
   // เวลาออกที่ใช้กับแผนปัจจุบัน — ตรึงไว้ตอนเฟสหนึ่ง ให้เฟสสอง (เลือกปั๊มใหม่ทีหลัง) ใช้เวลาเดียวกัน
   const planDepartTsRef = useRef<number>(0);
+  // เส้นเวลาของเส้นทางที่แสดงอยู่ — ชี้/แตะบนเส้นทางแล้วบอกว่าจะถึงตรงนั้นกี่โมง
+  const [routeTimeline, setRouteTimeline] = useState<{ points: TimelinePoint[]; departTs: number } | null>(null);
+  const [routeHover, setRouteHover] = useState<{ lat: number; lng: number; ts: number } | null>(null);
+  const hoverPinnedRef = useRef(false); // แตะ/คลิกบนเส้น = ค้างป้ายเวลาไว้ (มือถือไม่มี hover)
   const [rangeAdjust, setRangeAdjust] = useState<{
     baseRange: number; effRange: number; reducePct: number; tempC: number; avgKmh: number;
     tempSource: 'auto' | 'manual' | 'fallback';
@@ -1553,6 +1567,7 @@ function MapView({
         const perStop: ({ kwh: number; min: number } | null)[] = plannedStops.map(() => null);
         const etaByStop: (number | null)[] = plannedStops.map(() => null);
         const viaEtas: number[] = []; // เวลาถึงปลายทางระหว่างทาง/จุดกลับตัว ตามลำดับ
+        const legPauseSec: number[] = []; // เวลาชาร์จหลังจบเลก w (ปั๊มที่เป็นปลายเลกนั้น)
 
         for (let w = 0; w < points.length; w++) {
           soc -= (legKm[w] / effRange) * 100;
@@ -1581,6 +1596,7 @@ function MapView({
           totalChargeMin += min;
           perStop[points[w].stopIndex] = { kwh: Math.round(kwh * 10) / 10, min: Math.round(min) };
           etaByStop[points[w].stopIndex] = arrival.getTime();
+          legPauseSec[w] = min * 60;
           clockMin += min;
           soc = toSoc;
         }
@@ -1594,6 +1610,7 @@ function MapView({
         setTripEta({ destTs: departTs + clockMin * 60000, totalTripMin: Math.round(clockMin), departTs });
         // ไป-กลับ: ทุกปลายทางเป็นจุดผ่าน · ขาเดียว: ปลายทางสุดท้ายคือจุดจบทริป
         setDestEtas(roundTrip ? viaEtas : [...viaEtas, departTs + clockMin * 60000]);
+        setRouteTimeline({ points: buildTimeline(timelineLegs(legs), legPauseSec), departTs });
         setPlannedStops((prev: any[]) =>
           prev.map((s, i) => (etaByStop[i] != null ? { ...s, etaTs: etaByStop[i] } : s))
         );
@@ -1713,6 +1730,7 @@ function MapView({
     setChargeStats(null);
     setTripEta(null);
     setDestEtas([]);
+    setRouteTimeline(null);
     setRangeAdjust(null);
     setViaPoints([]);
     setRouteMarkers([]);
@@ -1721,7 +1739,42 @@ function MapView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tripData, directionsRenderer]);
 
+  // เส้นใสซ้อนบนเส้นทางไว้รับเมาส์/นิ้ว (เส้นของ DirectionsRenderer ฟัง event ไม่ได้)
+  // ชี้ตรงไหน = บอกเวลาที่จะถึงตรงนั้น รวมเวลาชาร์จที่ปั๊มก่อนหน้าแล้ว
+  useEffect(() => {
+    if (!map || !routeTimeline || routeTimeline.points.length < 2) return;
+    const { points, departTs } = routeTimeline;
+    const line = new google.maps.Polyline({
+      map,
+      path: points.map(p => ({ lat: p.lat, lng: p.lng })),
+      strokeColor: '#4080BF',
+      strokeOpacity: 0.01, // แทบมองไม่เห็น — หนากว่าเส้นจริงให้ชี้โดนง่าย
+      strokeWeight: 24,
+      clickable: !isPickingOnMap, // โหมดเลือกจุดบนแผนที่: ปล่อยคลิกผ่านไปให้แผนที่
+      zIndex: 10,
+    });
+    const show = (e: google.maps.PolyMouseEvent) => {
+      if (!e.latLng) return;
+      const hit = locateOnTimeline(points, { lat: e.latLng.lat(), lng: e.latLng.lng() });
+      if (hit) setRouteHover({ lat: hit.lat, lng: hit.lng, ts: departTs + hit.sec * 1000 });
+    };
+    const listeners = [
+      line.addListener('mousemove', show),
+      line.addListener('mouseout', () => { if (!hoverPinnedRef.current) setRouteHover(null); }),
+      line.addListener('click', (e: google.maps.PolyMouseEvent) => { hoverPinnedRef.current = true; show(e); }),
+    ];
+    return () => {
+      listeners.forEach(l => l.remove());
+      line.setMap(null);
+      hoverPinnedRef.current = false;
+      setRouteHover(null);
+    };
+  }, [map, routeTimeline, isPickingOnMap]);
+
   const handleMapClick = useCallback((e: MapMouseEvent) => {
+    // คลิกที่อื่นบนแผนที่ = ปิดป้ายเวลาที่ค้างไว้จากการแตะเส้นทาง
+    hoverPinnedRef.current = false;
+    setRouteHover(null);
     if (!isPickingOnMap || !e.detail.latLng || !geocodingLib) return;
 
     const geocoder = new geocodingLib.Geocoder();
@@ -1894,6 +1947,7 @@ function MapView({
         setChargeStats(null);
         setTripEta(null);
         setDestEtas([]);
+        setRouteTimeline(null);
         setRangeAdjust(null);
 
         const path = result.routes[0].overview_path;
@@ -2006,6 +2060,15 @@ function MapView({
           stopPoints.map(p => cumPathKm[p.index]),
           perStopMin,
         ));
+        // จุดแวะอยู่บนมาตร overview_path — แปลงกลับเป็นมาตรของ Directions ให้ตรงกับระยะของ step
+        setRouteTimeline({
+          points: buildTimeline(
+            timelineLegs(legs),
+            [],
+            stopPoints.map(p => ({ atKm: cumPathKm[p.index] / (pathKmPerDirKm || 1), sec: perStopMin * 60 })),
+          ),
+          departTs,
+        });
 
         if (stops.length > 0) {
           const minRate = Math.min(...rates);
@@ -2230,6 +2293,16 @@ function MapView({
             </AdvancedMarker>
           ))}
 
+          {/* ป้ายเวลาตรงจุดที่ชี้/แตะบนเส้นทาง */}
+          {routeHover && (
+            <AdvancedMarker position={{ lat: routeHover.lat, lng: routeHover.lng }} zIndex={60} className="pointer-events-none">
+              <div className="flex flex-col items-center">
+                <span className="bg-slate-900 text-white text-[10px] font-bold px-2 py-1 rounded-full shadow-xl whitespace-nowrap">ถึงตรงนี้ ~{formatClock(routeHover.ts)}</span>
+                <span className="w-3 h-3 mt-1 -mb-1.5 rounded-full bg-white border-[3px] border-slate-900 shadow" />
+              </div>
+            </AdvancedMarker>
+          )}
+
           {plannedStops.map((stop, i) => (
             <AdvancedMarker key={`stop-${i}`} position={stop.location} zIndex={10}>
               <div className="bg-secondary text-white px-3 py-1.5 rounded-2xl shadow-2xl border-2 border-white flex flex-col items-center animate-bounce">
@@ -2412,6 +2485,9 @@ function MapView({
                   </div>
                   <p className="text-lg font-black text-primary tabular-nums shrink-0">{formatClock(tripEta.destTs)}</p>
                 </div>
+              )}
+              {tripEta && (
+                <p className="text-[10px] text-muted-foreground text-center">ชี้หรือแตะบนเส้นทางในแผนที่ เพื่อดูว่าจะถึงตรงนั้นกี่โมง</p>
               )}
 
               {rangeAdjust && (
